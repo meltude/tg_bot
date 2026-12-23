@@ -34,6 +34,11 @@ pub struct Submission {
     /// Language the submitter used; used for the credit line and notifications.
     #[serde(default)]
     pub lang: Lang,
+    /// Submitted anonymously: published without a credit line and shown to
+    /// admins without the author's name/username/user ID. `user_id` is still
+    /// kept internally (pending limit, `/my`, decision notification).
+    #[serde(default)]
+    pub anonymous: bool,
     /// Post text, or the caption when `photos` is non-empty.
     pub text: String,
     /// Telegram file IDs of attached photos.
@@ -117,15 +122,23 @@ impl Store {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn create_submission(
         &mut self,
         user_id: i64,
         username: Option<String>,
         display_name: String,
         lang: Lang,
+        anonymous: bool,
         text: String,
         photos: Vec<String>,
     ) -> Result<Submission> {
+        // Anonymous submissions don't retain identifying fields at all.
+        let (username, display_name) = if anonymous {
+            (None, String::new())
+        } else {
+            (username, display_name)
+        };
         self.data.next_id += 1;
         let submission = Submission {
             id: self.data.next_id,
@@ -133,6 +146,7 @@ impl Store {
             username,
             display_name,
             lang,
+            anonymous,
             text,
             photos,
             status: Status::Pending,
@@ -246,6 +260,12 @@ impl Store {
         result
     }
 
+    /// Whether the user has explicitly chosen a language (via the first-`/start`
+    /// prompt or `/language`). Auto-detected languages in `lang_cache` don't count.
+    pub fn has_lang_choice(&self, user_id: i64) -> bool {
+        self.data.lang_choices.contains_key(&user_id)
+    }
+
     /// Language for messages sent without an incoming update (admin review DMs).
     pub fn preferred_lang(&self, user_id: i64) -> Lang {
         self.data
@@ -306,12 +326,15 @@ mod tests {
                 Some("alice".into()),
                 "Alice".into(),
                 Lang::En,
+                false,
                 "hello".into(),
                 vec![],
             )
             .unwrap();
         assert_eq!(sub.id, 1);
         assert_eq!(sub.lang, Lang::En);
+        assert!(!sub.anonymous);
+        assert_eq!(sub.username.as_deref(), Some("alice"));
         assert_eq!(store.pending_count_for_user(1), 1);
 
         let approved = store.resolve(1, Status::Approved).unwrap().unwrap();
@@ -336,13 +359,59 @@ mod tests {
         let path = temp_path("ids");
         let mut store = Store::load(&path).unwrap();
         store
-            .create_submission(1, None, "A".into(), Lang::Ru, "one".into(), vec![])
+            .create_submission(1, None, "A".into(), Lang::Ru, false, "one".into(), vec![])
             .unwrap();
         store.remove(1).unwrap();
         let second = store
-            .create_submission(1, None, "A".into(), Lang::Ru, "two".into(), vec![])
+            .create_submission(1, None, "A".into(), Lang::Ru, false, "two".into(), vec![])
             .unwrap();
         assert_eq!(second.id, 2);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn anonymous_submission_drops_identity_and_persists() {
+        let path = temp_path("anon");
+        let mut store = Store::load(&path).unwrap();
+        let sub = store
+            .create_submission(
+                7,
+                Some("alice".into()),
+                "Alice".into(),
+                Lang::En,
+                true,
+                "secret".into(),
+                vec![],
+            )
+            .unwrap();
+        assert!(sub.anonymous);
+        assert_eq!(sub.username, None);
+        assert_eq!(sub.display_name, "");
+        assert_eq!(sub.user_id, 7);
+
+        let reloaded = Store::load(&path).unwrap();
+        let saved = reloaded.get(sub.id).unwrap();
+        assert!(saved.anonymous);
+        assert_eq!(saved.username, None);
+        assert_eq!(saved.display_name, "");
+
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn old_data_without_anonymous_field_loads() {
+        // Submissions saved before the anonymous flag existed have no such field.
+        let path = temp_path("legacy");
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(
+            &path,
+            r#"{"next_id":1,"submissions":[{"id":1,"user_id":1,"username":"bob","display_name":"Bob","lang":"en","text":"hi","status":"pending","created_at":0}]}"#,
+        )
+        .unwrap();
+        let store = Store::load(&path).unwrap();
+        assert!(!store.get(1).unwrap().anonymous);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -353,16 +422,20 @@ mod tests {
         assert_eq!(store.lang_for(10, Some("ru")), Lang::Ru);
         assert_eq!(store.lang_for(10, Some("en")), Lang::En);
         assert_eq!(store.preferred_lang(10), Lang::En);
+        assert!(!store.has_lang_choice(10));
 
-        // Detected language is cached for later messages without an update.
+        // Detected language is cached for later messages without an update,
+        // but caching it is not an explicit choice (first /start still prompts).
         store.remember_lang(10, Some("ru")).unwrap();
         assert_eq!(store.preferred_lang(10), Lang::Ru);
+        assert!(!store.has_lang_choice(10));
         // Re-detecting a different Telegram language updates the cache.
         store.remember_lang(10, Some("en-US")).unwrap();
         assert_eq!(store.preferred_lang(10), Lang::En);
 
         // Explicit choice wins over Telegram's language code and persists.
         store.set_lang_choice(10, Lang::Ru).unwrap();
+        assert!(store.has_lang_choice(10));
         assert_eq!(store.lang_for(10, Some("en")), Lang::Ru);
         store.remember_lang(10, Some("en")).unwrap();
         assert_eq!(store.preferred_lang(10), Lang::Ru);

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 
-/// Bot interface language. Detected from the Telegram `language_code` of the
-/// user (`ru*` -> Russian, everything else -> English) and can be overridden
-/// per user with `/language en|ru`.
+/// Bot interface language. On the first `/start` the user picks one explicitly
+/// (that choice is stored); until then it is detected from the Telegram
+/// `language_code` (`ru*` -> Russian, everything else -> English) and can be
+/// changed later with `/language en|ru`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Lang {
@@ -37,7 +38,7 @@ Send me a post you'd like to see in <b>{channel}</b> and I'll pass it to the adm
 - <b>Text</b>: just send the text of the post (title, price, description, link...).\n\
 - <b>Photo</b>: send a photo with a caption; the caption becomes the post text.\n\
 - <b>Album</b>: send up to 10 photos with a caption on the first one.\n\n\
-You'll get a preview first. Press <b>Submit for review</b>, and once an admin approves it, the post is published automatically with a mention of your name.\n\n\
+You'll get a preview first. Press <b>Submit for review</b>, and once an admin approves it, the post is published automatically with a mention of your name. Or press <b>Submit anonymously</b>: then your name is shown neither to the admins nor in the channel, and the post is published without a credit line.\n\n\
 <b>Commands</b>\n\
 /cancel - cancel previews waiting for your confirmation\n\
 /my - status of your recent suggestions\n\
@@ -52,7 +53,7 @@ You'll get a preview first. Press <b>Submit for review</b>, and once an admin ap
 - <b>Текст</b>: просто отправьте текст поста (заголовок, цена, описание, ссылка...).\n\
 - <b>Фото</b>: отправьте фото с подписью; подпись станет текстом поста.\n\
 - <b>Альбом</b>: отправьте до 10 фото с подписью у первого.\n\n\
-Сначала вы увидите предпросмотр. Нажмите <b>Отправить на проверку</b>, и как только админ одобрит пост, он автоматически опубликуется в канале с упоминанием вас.\n\n\
+Сначала вы увидите предпросмотр. Нажмите <b>Отправить на проверку</b>, и как только админ одобрит пост, он автоматически опубликуется в канале с упоминанием вас. Или нажмите <b>Отправить анонимно</b>: тогда ваше имя не увидят ни админы, ни читатели канала, а пост опубликуется без строки об авторе.\n\n\
 <b>Команды</b>\n\
 /cancel - отменить предпросмотры, ожидающие подтверждения\n\
 /my - статус ваших последних предложений\n\
@@ -65,15 +66,40 @@ You'll get a preview first. Press <b>Submit for review</b>, and once an admin ap
 
 pub fn preview_text(lang: Lang) -> &'static str {
     match lang {
-        Lang::En => "<b>Preview</b>\n\nThis is how your post will look in the channel (with your credit line). Send it to the admins for review?",
-        Lang::Ru => "<b>Предпросмотр</b>\n\nТак ваш пост будет выглядеть в канале (со строкой об авторе). Отправить его админам на проверку?",
+        Lang::En => {
+            "<b>Preview</b>\n\nThis is how your post will look in the channel (with your credit line). Send it to the admins for review, or submit it <b>anonymously</b> - then neither the admins nor the channel readers will see who sent it, and it will be published without the credit line."
+        }
+        Lang::Ru => {
+            "<b>Предпросмотр</b>\n\nТак ваш пост будет выглядеть в канале (со строкой об авторе). Отправить его админам на проверку или <b>анонимно</b> - тогда ни админы, ни читатели канала не узнают, кто его отправил, а пост опубликуется без строки об авторе."
+        }
     }
+}
+
+/// Shown before the user has chosen a language, so it is bilingual on purpose:
+/// each button is labelled with the language name in that language anyway.
+pub fn language_prompt() -> &'static str {
+    "Please choose your language:\nВыберите язык, пожалуйста:"
+}
+
+pub fn btn_english() -> &'static str {
+    "English"
+}
+
+pub fn btn_russian() -> &'static str {
+    "Русский"
 }
 
 pub fn btn_submit(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Submit for review",
         Lang::Ru => "Отправить на проверку",
+    }
+}
+
+pub fn btn_submit_anonymous(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Submit anonymously",
+        Lang::Ru => "Отправить анонимно",
     }
 }
 
@@ -174,8 +200,8 @@ pub fn user_id_info(lang: Lang, user_id: i64) -> String {
 
 pub fn language_usage(lang: Lang) -> String {
     match lang {
-        Lang::En => "Current language: <b>English</b>.\n\nTo change it, send <code>/language en</code> or <code>/language ru</code>.".to_string(),
-        Lang::Ru => "Текущий язык: <b>русский</b>.\n\nЧтобы изменить его, отправьте <code>/language en</code> или <code>/language ru</code>.".to_string(),
+        Lang::En => "Current language: <b>English</b>.\n\nTap a button below to change it, or send <code>/language en</code> or <code>/language ru</code>.".to_string(),
+        Lang::Ru => "Текущий язык: <b>русский</b>.\n\nНажмите кнопку ниже, чтобы изменить его, или отправьте <code>/language en</code> или <code>/language ru</code>.".to_string(),
     }
 }
 
@@ -235,6 +261,13 @@ pub fn my_header(lang: Lang) -> &'static str {
     }
 }
 
+pub fn anonymous_label(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "anonymous",
+        Lang::Ru => "анонимно",
+    }
+}
+
 pub fn status_pending(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Waiting for review",
@@ -281,6 +314,24 @@ pub fn sending_to_admins(lang: Lang) -> &'static str {
     match lang {
         Lang::En => "Sending your suggestion to the admins...",
         Lang::Ru => "Отправляю ваше предложение админам...",
+    }
+}
+
+pub fn sending_to_admins_anonymous(lang: Lang) -> &'static str {
+    match lang {
+        Lang::En => "Sending your suggestion to the admins anonymously...",
+        Lang::Ru => "Отправляю ваше предложение админам анонимно...",
+    }
+}
+
+pub fn sent_for_review_anonymous(lang: Lang, id: u64) -> String {
+    match lang {
+        Lang::En => format!(
+            "<b>Sent for review anonymously!</b>\n\nYour suggestion is #{id}. Neither the admins nor the channel readers will see who sent it. You'll get a message here as soon as an admin approves or rejects it."
+        ),
+        Lang::Ru => format!(
+            "<b>Отправлено на проверку анонимно!</b>\n\nВаше предложение - #{id}. Ни админы, ни читатели канала не узнают, кто его отправил. Я напишу вам сюда, как только админ одобрит или отклонит его."
+        ),
     }
 }
 
@@ -372,6 +423,17 @@ pub fn admin_review(
         ),
         Lang::Ru => format!(
             "<b>Предложение #{id}</b>\n\nОт: {name}{username}\nUser ID: <code>{user_id}</code>\n\nОпубликовать этот пост в <b>{channel}</b>?"
+        ),
+    }
+}
+
+pub fn admin_review_anonymous(lang: Lang, id: u64, channel: &str) -> String {
+    match lang {
+        Lang::En => format!(
+            "<b>Suggestion #{id}</b>\n\nFrom: <b>anonymous</b> (identity hidden)\n\nPublish this post to <b>{channel}</b>?"
+        ),
+        Lang::Ru => format!(
+            "<b>Предложение #{id}</b>\n\nОт: <b>анонимно</b> (автор скрыт)\n\nОпубликовать этот пост в <b>{channel}</b>?"
         ),
     }
 }
@@ -500,6 +562,11 @@ mod tests {
             let mut samples: Vec<String> = vec![
                 welcome(lang, "Name", "@channel"),
                 preview_text(lang).to_string(),
+                language_prompt().to_string(),
+                btn_english().to_string(),
+                btn_russian().to_string(),
+                anonymous_label(lang).to_string(),
+                btn_submit_anonymous(lang).to_string(),
                 btn_submit(lang).to_string(),
                 btn_cancel(lang).to_string(),
                 btn_approve(lang).to_string(),
@@ -528,7 +595,9 @@ mod tests {
                 preview_not_yours(lang).to_string(),
                 preview_already_done(lang).to_string(),
                 sending_to_admins(lang).to_string(),
+                sending_to_admins_anonymous(lang).to_string(),
                 sent_for_review(lang, 1),
+                sent_for_review_anonymous(lang, 1),
                 answer_sent(lang).to_string(),
                 answer_cancelled(lang).to_string(),
                 no_admin_reached(lang).to_string(),
@@ -539,6 +608,7 @@ mod tests {
                 not_found(lang).to_string(),
                 decision_save_failed(lang).to_string(),
                 admin_review(lang, 1, "Name", " (@user)", 1, "@channel"),
+                admin_review_anonymous(lang, 1, "@channel"),
                 approved_controls(lang, "@channel", 1),
                 rejected_controls(lang, 1),
                 approved_notify(lang, 1, Some("https://t.me/channel")),

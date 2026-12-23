@@ -77,13 +77,23 @@ pub fn escape_html(input: &str) -> String {
 }
 
 /// Final post body: escaped user text + blank line + credit line.
-pub fn render_html(text: &str, author: &Author, lang: Lang) -> String {
-    format!("{}\n\n{}", escape_html(text), author.credit_html(lang))
+/// Anonymous posts carry no credit line at all.
+pub fn render_html(text: &str, author: &Author, lang: Lang, anonymous: bool) -> String {
+    if anonymous {
+        escape_html(text)
+    } else {
+        format!("{}\n\n{}", escape_html(text), author.credit_html(lang))
+    }
 }
 
-/// Visible length of the final post (text + "\n\n" + credit line) in UTF-16 code units.
-pub fn final_length(text: &str, author: &Author, lang: Lang) -> usize {
-    text.encode_utf16().count() + 2 + author.credit_plain(lang).encode_utf16().count()
+/// Visible length of the final post (text + "\n\n" + credit line, unless
+/// anonymous) in UTF-16 code units.
+pub fn final_length(text: &str, author: &Author, lang: Lang, anonymous: bool) -> usize {
+    if anonymous {
+        text.encode_utf16().count()
+    } else {
+        text.encode_utf16().count() + 2 + author.credit_plain(lang).encode_utf16().count()
+    }
 }
 
 /// Telegram allows 4096 characters for text posts and 1024 for photo captions.
@@ -92,8 +102,8 @@ pub fn limit_for(photo_count: usize) -> usize {
 }
 
 /// Sends the final post (exactly as it will appear in the channel, credit line
-/// included) to any chat: a preview in the user's DM, copies to admins, or the
-/// channel itself.
+/// included unless `anonymous`) to any chat: a preview in the user's DM,
+/// copies to admins, or the channel itself.
 pub async fn send_post(
     bot: &Bot,
     chat: Recipient,
@@ -101,8 +111,9 @@ pub async fn send_post(
     photos: &[String],
     author: &Author,
     lang: Lang,
+    anonymous: bool,
 ) -> Result<Vec<Message>, teloxide::RequestError> {
-    let html = render_html(text, author, lang);
+    let html = render_html(text, author, lang, anonymous);
     match photos {
         [] => {
             let msg = bot.send_message(chat, html).parse_mode(ParseMode::Html).await?;
@@ -150,9 +161,19 @@ mod tests {
     }
 
     #[test]
+    fn renders_anonymous_without_credit() {
+        let a = author(Some("alice"), "Alice <3");
+        assert_eq!(
+            render_html("Selling <bike> & helmet", &a, Lang::En, true),
+            "Selling &lt;bike&gt; &amp; helmet"
+        );
+        assert_eq!(final_length("hello", &a, Lang::En, true), 5);
+    }
+
+    #[test]
     fn renders_english_username_credit() {
         let a = author(Some("alice"), "Alice <3");
-        let html = render_html("Selling <bike> & helmet", &a, Lang::En);
+        let html = render_html("Selling <bike> & helmet", &a, Lang::En, false);
         assert_eq!(
             html,
             "Selling &lt;bike&gt; &amp; helmet\n\nSent by: <a href=\"https://t.me/alice\">@alice</a>"
@@ -163,7 +184,7 @@ mod tests {
     #[test]
     fn renders_russian_username_credit() {
         let a = author(Some("alice"), "Alice");
-        let html = render_html("Продаю велосипед", &a, Lang::Ru);
+        let html = render_html("Продаю велосипед", &a, Lang::Ru, false);
         assert_eq!(
             html,
             "Продаю велосипед\n\nАвтор: <a href=\"https://t.me/alice\">@alice</a>"
@@ -174,7 +195,7 @@ mod tests {
     #[test]
     fn renders_name_credit_without_username() {
         let a = author(None, "Bob & Co");
-        let html = render_html("Hello", &a, Lang::En);
+        let html = render_html("Hello", &a, Lang::En, false);
         assert_eq!(
             html,
             "Hello\n\nSent by: <a href=\"tg://user?id=42\">Bob &amp; Co</a>"
@@ -186,8 +207,8 @@ mod tests {
     fn counts_final_length() {
         let a = author(Some("alice"), "Alice");
         let en_credit = "Sent by: @alice".encode_utf16().count();
-        assert_eq!(final_length("hello", &a, Lang::En), 5 + 2 + en_credit);
+        assert_eq!(final_length("hello", &a, Lang::En, false), 5 + 2 + en_credit);
         let ru_credit = "Автор: @alice".encode_utf16().count();
-        assert_eq!(final_length("привет", &a, Lang::Ru), 6 + 2 + ru_credit);
+        assert_eq!(final_length("привет", &a, Lang::Ru, false), 6 + 2 + ru_credit);
     }
 }

@@ -114,6 +114,45 @@ fn stored_lang(state: &AppState, user_id: i64) -> Lang {
     store.preferred_lang(user_id)
 }
 
+/// Whether the user has explicitly picked a language yet (as opposed to the
+/// auto-detected one). First-time users are asked on `/start`.
+fn has_lang_choice(state: &AppState, user_id: i64) -> bool {
+    let store = state.store.lock().expect("store lock poisoned");
+    store.has_lang_choice(user_id)
+}
+
+/// Inline buttons for choosing English or Russian. Button labels are the
+/// language names in their own language, so they work before any choice.
+fn language_keyboard() -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::callback(i18n::btn_english(), "lang:en"),
+        InlineKeyboardButton::callback(i18n::btn_russian(), "lang:ru"),
+    ]])
+}
+
+/// Asks the user to pick a preferred language (used on first `/start`).
+async fn send_language_prompt(bot: &Bot, chat: Recipient) -> Result<()> {
+    bot.send_message(chat, i18n::language_prompt())
+        .reply_markup(language_keyboard())
+        .await?;
+    Ok(())
+}
+
+async fn send_welcome(
+    bot: &Bot,
+    state: &AppState,
+    author: &Author,
+    lang: Lang,
+    chat: Recipient,
+) -> Result<()> {
+    let name = escape_html(&author.display_name);
+    let channel = escape_html(&channel_label(&state.config, lang));
+    bot.send_message(chat, i18n::welcome(lang, &name, &channel))
+        .parse_mode(ParseMode::Html)
+        .await?;
+    Ok(())
+}
+
 /// Channel name for a chat message. Public channels show their @username; for
 /// private channels the fallback fits phrases like "in {channel}" / "в {channel}".
 fn channel_label(config: &Config, lang: Lang) -> String {
@@ -208,11 +247,13 @@ async fn handle_command(
     };
     match command.as_str() {
         "start" | "help" => {
-            let name = escape_html(&author.display_name);
-            let channel = escape_html(&channel_label(&state.config, lang));
-            bot.send_message(chat, i18n::welcome(lang, &name, &channel))
-                .parse_mode(ParseMode::Html)
-                .await?;
+            if has_lang_choice(state, author.user_id) {
+                send_welcome(bot, state, author, lang, chat).await?;
+            } else {
+                // First time: ask for the preferred language before the welcome.
+                // Once they tap a button, the welcome follows in that language.
+                send_language_prompt(bot, chat).await?;
+            }
         }
         "id" => {
             bot.send_message(chat, i18n::user_id_info(lang, author.user_id))
@@ -242,6 +283,7 @@ async fn handle_language_command(
     let Some(argument) = argument else {
         bot.send_message(chat, i18n::language_usage(lang))
             .parse_mode(ParseMode::Html)
+            .reply_markup(language_keyboard())
             .await?;
         return Ok(());
     };
@@ -300,7 +342,9 @@ async fn create_draft_preview(
     }
 
     let limit = limit_for(photos.len());
-    let length = final_length(&text, &author, lang);
+    // The preview is credited; an anonymous submission only drops the credit
+    // line, so it is never longer than what was checked here.
+    let length = final_length(&text, &author, lang, false);
     if length > limit {
         let message = i18n::too_long(lang, length, limit, !photos.is_empty(), length - limit);
         bot.send_message(chat, message).await?;
@@ -331,7 +375,7 @@ async fn create_draft_preview(
         .insert(draft_id, draft);
 
     // Show the post exactly as it will look in the channel.
-    if let Err(err) = send_post(bot, chat.clone(), &text, &photos, &author, lang).await {
+    if let Err(err) = send_post(bot, chat.clone(), &text, &photos, &author, lang, false).await {
         state.drafts.lock().expect("drafts lock poisoned").remove(&draft_id);
         return Err(anyhow!("failed to send the preview: {err}"));
     }
@@ -357,6 +401,10 @@ fn preview_keyboard(draft_id: u64, lang: Lang) -> InlineKeyboardMarkup {
         vec![InlineKeyboardButton::callback(
             i18n::btn_submit(lang),
             format!("sub:{draft_id}"),
+        )],
+        vec![InlineKeyboardButton::callback(
+            i18n::btn_submit_anonymous(lang),
+            format!("anon:{draft_id}"),
         )],
         vec![InlineKeyboardButton::callback(
             i18n::btn_cancel(lang),
@@ -506,7 +554,12 @@ async fn show_my(
                 Status::Approved => i18n::status_approved(lang),
                 Status::Rejected => i18n::status_rejected(lang),
             };
-            out.push_str(&format!("#{} - {}\n", submission.id, status));
+            let anonymous = if submission.anonymous {
+                format!(" ({})", i18n::anonymous_label(lang))
+            } else {
+                String::new()
+            };
+            out.push_str(&format!("#{} - {}{}\n", submission.id, status, anonymous));
         }
         out
     };
@@ -521,22 +574,106 @@ async fn handle_callback(bot: Bot, query: CallbackQuery, state: Arc<AppState>) -
     let Some(data) = query.data.as_deref() else {
         return answer_query(&bot, &query, "", false).await;
     };
-    let Some((action, raw_id)) = data.split_once(':') else {
-        return answer_query(&bot, &query, "", false).await;
-    };
-    let Ok(id) = raw_id.parse::<u64>() else {
+    let Some((action, raw)) = data.split_once(':') else {
         return answer_query(&bot, &query, "", false).await;
     };
     let actor_id = query.from.id.0 as i64;
     let lang = resolve_lang(&state, actor_id, query.from.language_code.as_deref());
 
+    // Language buttons carry "en"/"ru" instead of a numeric ID.
+    if action == "lang" {
+        return handle_lang_choice(&bot, &state, &query, actor_id, lang, raw).await;
+    }
+
+    let Ok(id) = raw.parse::<u64>() else {
+        return answer_query(&bot, &query, "", false).await;
+    };
     match action {
-        "sub" => handle_submit(&bot, &state, &query, actor_id, lang, id).await,
+        "sub" => handle_submit(&bot, &state, &query, actor_id, lang, false, id).await,
+        "anon" => handle_submit(&bot, &state, &query, actor_id, lang, true, id).await,
         "cancel" => handle_cancel(&bot, &state, &query, actor_id, lang, id).await,
         "approve" => handle_review(&bot, &state, &query, actor_id, lang, true, id).await,
         "reject" => handle_review(&bot, &state, &query, actor_id, lang, false, id).await,
         _ => answer_query(&bot, &query, "", false).await,
     }
+}
+
+/// (chat_id, message_id) of the message a callback was pressed on, if any.
+fn query_message_target(query: &CallbackQuery) -> Option<(i64, i32)> {
+    let message = query.message.as_ref()?;
+    Some((message.chat().id.0, message.id().0))
+}
+
+/// User tapped a language button (first-`/start` prompt or `/language`).
+/// Stores the choice, replaces the prompt with a confirmation, and - for a
+/// first-time user - follows up with the welcome in the chosen language.
+async fn handle_lang_choice(
+    bot: &Bot,
+    state: &Arc<AppState>,
+    query: &CallbackQuery,
+    actor_id: i64,
+    lang: Lang,
+    raw: &str,
+) -> Result<()> {
+    let Some(new_lang) = Lang::parse(raw) else {
+        return answer_query(bot, query, i18n::language_invalid(lang), true).await;
+    };
+    let first_choice = !has_lang_choice(state, actor_id);
+    // Scope the guard so it is dropped before any `.await` below.
+    let saved = {
+        let mut store = state.store.lock().expect("store lock poisoned");
+        store.set_lang_choice(actor_id, new_lang)
+    };
+    if let Err(err) = saved {
+        log::error!("Failed to save language for user {actor_id}: {err:#}");
+        return answer_query(bot, query, i18n::language_save_failed(lang), true).await;
+    }
+    answer_query(bot, query, "", false).await?;
+
+    let confirmation = i18n::language_changed(new_lang);
+    let mut edited = false;
+    if let Some((chat_id, message_id)) = query_message_target(query) {
+        edited = bot
+            .edit_message_text(
+                Recipient::Id(ChatId(chat_id)),
+                MessageId(message_id),
+                confirmation,
+            )
+            .parse_mode(ParseMode::Html)
+            .reply_markup(InlineKeyboardMarkup::default())
+            .await
+            .is_ok();
+        if !edited {
+            log::warn!("Could not edit the language prompt of user {actor_id}");
+        }
+    }
+    if !edited
+        && let Err(err) = bot
+            .send_message(Recipient::Id(ChatId(actor_id)), confirmation)
+            .await
+    {
+        log::warn!("Could not confirm the language choice of user {actor_id}: {err}");
+    }
+
+    if first_choice {
+        let author = Author {
+            user_id: actor_id,
+            username: query.from.username.clone(),
+            display_name: query.from.full_name(),
+        };
+        if let Err(err) = send_welcome(
+            bot,
+            state,
+            &author,
+            new_lang,
+            Recipient::Id(ChatId(actor_id)),
+        )
+        .await
+        {
+            log::warn!("Could not send the welcome to user {actor_id}: {err}");
+        }
+    }
+    Ok(())
 }
 
 async fn answer_query(
@@ -558,13 +695,17 @@ async fn answer_query(
     Ok(())
 }
 
-/// User pressed "Submit for review". Wraps the draft into a submission and copies it to all admins.
+/// User pressed "Submit for review" (`anonymous == false`) or "Submit
+/// anonymously" (`anonymous == true`). Wraps the draft into a submission and
+/// copies it to all admins.
+#[allow(clippy::too_many_arguments)]
 async fn handle_submit(
     bot: &Bot,
     state: &Arc<AppState>,
     query: &CallbackQuery,
     actor_id: i64,
     lang: Lang,
+    anonymous: bool,
     draft_id: u64,
 ) -> Result<()> {
     enum SubmitError {
@@ -602,6 +743,7 @@ async fn handle_submit(
                     draft.author.username.clone(),
                     draft.author.display_name.clone(),
                     lang,
+                    anonymous,
                     draft.text.clone(),
                     draft.photos.clone(),
                 )
@@ -632,7 +774,12 @@ async fn handle_submit(
     };
 
     if let Some((chat_id, message_id)) = draft.controls {
-        edit_controls(bot, chat_id, message_id, i18n::sending_to_admins(lang), None).await;
+        let text = if anonymous {
+            i18n::sending_to_admins_anonymous(lang)
+        } else {
+            i18n::sending_to_admins(lang)
+        };
+        edit_controls(bot, chat_id, message_id, text, None).await;
     }
 
     // Send the final post to every admin with Approve / Reject buttons.
@@ -648,6 +795,7 @@ async fn handle_submit(
             &submission.photos,
             &submission.author(),
             submission.lang,
+            submission.anonymous,
         )
         .await
         {
@@ -716,14 +864,12 @@ async fn handle_submit(
     }
 
     if let Some((chat_id, message_id)) = draft.controls {
-        edit_controls(
-            bot,
-            chat_id,
-            message_id,
-            &i18n::sent_for_review(lang, submission.id),
-            None,
-        )
-        .await;
+        let text = if anonymous {
+            i18n::sent_for_review_anonymous(lang, submission.id)
+        } else {
+            i18n::sent_for_review(lang, submission.id)
+        };
+        edit_controls(bot, chat_id, message_id, &text, None).await;
     }
     answer_query(bot, query, i18n::answer_sent(lang), false).await
 }
@@ -815,6 +961,7 @@ async fn handle_review(
         &submission.photos,
         &submission.author(),
         submission.lang,
+        submission.anonymous,
     )
     .await
     {
@@ -884,13 +1031,17 @@ async fn notify_submitter(bot: &Bot, state: &AppState, submission: &Submission, 
 }
 
 fn admin_review_text(state: &AppState, submission: &Submission, lang: Lang) -> String {
+    let channel = escape_html(&channel_label(&state.config, lang));
+    if submission.anonymous {
+        // Don't leak who sent it: no name, username or user ID for admins.
+        return i18n::admin_review_anonymous(lang, submission.id, &channel);
+    }
     let author = submission.author();
     let username = match author.username.as_deref().filter(|name| !name.is_empty()) {
         Some(username) => format!(" (@{})", escape_html(username)),
         None => String::new(),
     };
     let name = escape_html(&author.display_name);
-    let channel = escape_html(&channel_label(&state.config, lang));
     i18n::admin_review(lang, submission.id, &name, &username, submission.user_id, &channel)
 }
 
@@ -919,6 +1070,39 @@ async fn edit_controls(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use teloxide::types::InlineKeyboardButtonKind;
+
+    fn callback_datas(keyboard: &InlineKeyboardMarkup) -> Vec<String> {
+        keyboard
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter_map(|button| match &button.kind {
+                InlineKeyboardButtonKind::CallbackData(data) => Some(data.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn language_keyboard_offers_english_and_russian() {
+        assert_eq!(
+            callback_datas(&language_keyboard()),
+            ["lang:en".to_string(), "lang:ru".to_string()]
+        );
+    }
+
+    #[test]
+    fn preview_keyboard_offers_anonymous_submit() {
+        assert_eq!(
+            callback_datas(&preview_keyboard(7, Lang::En)),
+            [
+                "sub:7".to_string(),
+                "anon:7".to_string(),
+                "cancel:7".to_string()
+            ]
+        );
+    }
 
     #[test]
     fn parses_commands() {
